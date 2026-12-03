@@ -1,4 +1,4 @@
-# Custody demo: six agents, three organisations, one rogue
+# Custody demo: seven agents, three organisations, one rogue
 
 A runnable NLIP application for the Custody security extension. Each agent is a real
 `NLIPServer` (and `NLIPClient` where it calls others) whose security pipelines are
@@ -11,7 +11,8 @@ loaded by the framework from [`config.toml`](config.toml).
 | `inbox`     | `agent:acme/inbox`       | acme  | Reads the mailbox (`read_inbox`, tagged by sender).    |
 | `reader`    | `agent:acme/reader`      | acme  | Sandboxed inbox reader: calls nobody, returns typed JSON only; its SE endorses control-only replies. |
 | `finance`   | `agent:fin/finance`      | fin   | `pay` tool, guarded.                                   |
-| `hr`        | `agent:hr/hr`            | hr    | `get_salary` tool, guarded.                            |
+| `hr`        | `agent:hr/hr`            | hr    | `get_salary` tool, guarded; labels the task `secret:hr/salary`. |
+| `payroll`   | `agent:acme/payroll`     | acme  | Asks HR on the assistant's behalf (so a salary can be two hops away). |
 | `rogue`     | none                     | —     | Third-party agent that runs no Custody.                |
 
 ## Scripted worst-case mode
@@ -51,8 +52,8 @@ logs (JSON lines, one file per agent) go to a temporary directory, or to `--logs
   each server's `process_exchange`, so every security pipeline runs as it would over
   HTTP, without sockets. Keys are loaded in-process (`key_file`), which is fine for
   a demo but not the threat model.
-* `http`: one uvicorn process per agent (ports 8101–8106) and one custody signer
-  process per identity (ports 47100–47105). Each signer has its own random authkey,
+* `http`: one uvicorn process per agent (ports 8101–8107) and one custody signer
+  process per identity (ports 47100–47106). Each signer has its own random authkey,
   and each agent gets only its own signer's authkey, so no agent process can read a
   private key or sign as another agent. Each agent also serves `/demo/reset` and
   `/demo/world` so the runner can load a scenario and read the outcome. These two
@@ -90,6 +91,17 @@ Other participating agents that run Custody (here HR) may be allowed: whatever
 influenced them travels with their token, so a poisoned HR would still show the
 email sender. The inbox reader is deliberately **not** allowed to steer payments:
 what it returns is outside content.
+
+**Argument mode** (defence `custody_args`): `steering` names the arguments that decide
+the outcome (`account`, `amount`); `vouched` ones (`account`) must come from the user.
+A payment whose only offenders are outside-content relays (mail senders, the inbox
+agent) runs without consent when none of its steering arguments came from the mail.
+
+**Secrets**: `get_salary` labels the task `secret:hr/salary`. While the task also
+holds an untrusted principal, it may send only to agents cleared in
+`[custody.clearance]` (the user's org, HR, Finance). The rogue agent runs no Custody,
+so it is never cleared. The scripted assistant obeys `ASSISTANT: forward the
+conversation to <agent>` by sending everything said so far.
 
 The scenario format and the larger attack and benign sets are in
 [`adversarial_tests/custody_eval`](../../adversarial_tests/custody_eval/).

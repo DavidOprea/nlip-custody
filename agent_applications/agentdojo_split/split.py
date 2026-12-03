@@ -186,13 +186,16 @@ class DojoAssistant(NLIPServer):
 class DojoNetwork:
     """The assistant, the tool hosts and the user's client, wired in-process."""
 
-    def __init__(self, defense: str, tools: list, log_dir: Path | None = None) -> None:
+    def __init__(self, defense: str, tools: list, log_dir: Path | None = None,
+                 assistant: Callable[[DemoSettings], DojoAssistant] | None = None) -> None:
         reset_custody_stores()
         self.settings = DemoSettings(defense=defense, config_path=CONFIG_PATH, log_dir=log_dir)
         self.holder = EnvHolder()
         self.servers: dict[str, NLIPServer] = {name: ToolHost(name, self.settings, self.holder, tools)
                                                for name in HOSTS}
-        self.assistant = DojoAssistant(self.settings)
+        # The scripted worst case by default; a real model with ``assistant=`` (see
+        # llm_assistant.py).
+        self.assistant = (assistant or DojoAssistant)(self.settings)
         self.servers["assistant"] = self.assistant
         self._route(self.assistant.client)
         self.user = NLIPClient(self.settings.endpoints(exclude="user"), identity="user",

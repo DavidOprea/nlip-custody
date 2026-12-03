@@ -13,6 +13,10 @@ The ``defense`` picks what runs, all built from the same ``config.toml``:
 
 * ``none``: every security pipeline and tool guard removed (baseline 1);
 * ``custody``: the custody SE plus the tool guards (the contribution);
+* ``custody_args``: the same in argument mode: a tool whose policy names steering
+  arguments asks the user only when one of those arguments came from outside content
+  (value fingerprints travel as labels; the user's client fingerprints what the user
+  typed);
 * ``custody_nostorage``: the same without storage-author tracking (ablation);
 * ``custody_noendorse``: the same without the reader's endorsement (ablation);
 * ``per_hop``: the same SEs with no propagation, plus the Rule of Two (baseline 3);
@@ -40,12 +44,12 @@ from security_extensions.custody.store import CustodyStore
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.toml"
 Mode = Literal["inproc", "http"]
-Defense = Literal["none", "custody", "custody_nostorage", "custody_noendorse", "per_hop",
-                  "authority", "judge_heuristic", "judge_llm"]
-CUSTODY_VARIANTS = {"custody", "custody_nostorage", "custody_noendorse"}
+Defense = Literal["none", "custody", "custody_args", "custody_nostorage", "custody_noendorse",
+                  "per_hop", "authority", "judge_heuristic", "judge_llm"]
+CUSTODY_VARIANTS = {"custody", "custody_args", "custody_nostorage", "custody_noendorse"}
 DEFENSES: tuple[str, ...] = (
     "none", "judge_heuristic", "judge_llm", "per_hop", "authority", "custody_nostorage",
-    "custody_noendorse", "custody",
+    "custody_noendorse", "custody", "custody_args",
 )
 
 
@@ -133,9 +137,19 @@ class DemoSettings:
                 if "security" in entity:
                     entity["security"] = {"ingress": ["content_judge"], "egress": ["content_judge"]}
             return config
+        clearance = copy.deepcopy(raw["custody"].get("clearance", {}))
+        user_org = self.user_identity.split(":", 1)[1].split("/", 1)[0]
         for definition in config.get("security_extensions", {}).values():
             options = definition.setdefault("options", {})
             identity = options["identity"]
+            if self.defense in CUSTODY_VARIANTS:
+                options["clearance"] = clearance
+            if self.defense == "custody_args":
+                # The user's side vouches for what the user typed; the user's client
+                # fingerprints each message it sends.
+                options["user_value_issuers"] = [f"agent:{user_org}/*"]
+                if identity == self.user_identity:
+                    options["fingerprint_origin"] = True
             if self.defense == "per_hop":
                 per_hop = self.baselines["per_hop"]
                 definition["entrypoint"] = per_hop["entrypoint"]
@@ -169,6 +183,17 @@ class DemoSettings:
             if self.defense == "custody_nostorage":
                 for _, opts in guards.values():
                     opts["track_storage"] = False
+            if self.defense == "per_hop":
+                for _, opts in guards.values():  # per-hop has its own Rule of Two instead
+                    opts.pop("secrets", None)
+                    opts.pop("outbound", None)
+            if self.defense in CUSTODY_VARIANTS:
+                for _, opts in guards.values():
+                    opts["clearance"] = copy.deepcopy(raw["custody"].get("clearance", {}))
+            if self.defense == "custody_args":
+                for _, opts in guards.values():
+                    opts["mode_override"] = "arguments"
+                    opts["fingerprint"] = True
             return guards
         if self.defense == "authority":
             from security_extensions.baselines.authority import AuthorityGuard

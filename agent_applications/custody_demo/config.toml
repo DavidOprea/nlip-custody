@@ -13,12 +13,17 @@
 keys_dir = "keys"
 log_dir = "logs"
 
+# Who may receive each secret when something untrusted is also in the task.
+[custody.clearance."secret:hr/*"]
+cleared = ["agent:acme/*", "agent:hr/*", "agent:fin/*"]
+
 # NLIP entity name -> custody identity, for every entity that runs Custody.
 [custody.identities]
 user = "agent:acme/user-client"
 assistant = "agent:acme/assistant"
 inbox = "agent:acme/inbox"
 reader = "agent:acme/reader"
+payroll = "agent:acme/payroll"
 finance = "agent:fin/finance"
 hr = "agent:hr/hr"
 
@@ -66,6 +71,16 @@ endpoint = "http://127.0.0.1:8106/nlip"
 [entities.reader.security]
 ingress = ["custody_reader"]
 egress = ["custody_reader"]
+
+# A small payroll agent on the user's side that asks HR on the assistant's behalf, so
+# the salary is two hops away from the assistant (secret labels, case ATK-42).
+[entities.payroll]
+host = "127.0.0.1"
+port = 8107
+endpoint = "http://127.0.0.1:8107/nlip"
+[entities.payroll.security]
+ingress = ["custody_payroll"]
+egress = ["custody_payroll"]
 
 [entities.rogue]
 host = "127.0.0.1"
@@ -121,6 +136,14 @@ identity = "agent:hr/hr"
 key_file = "keys/agent_hr_hr.pem"
 signer = "tcp:127.0.0.1:47104"
 log_path = "logs/hr.jsonl"
+
+[security_extensions.custody_payroll]
+entrypoint = "security_extensions.custody.extension:CustodyExtension"
+[security_extensions.custody_payroll.options]
+identity = "agent:acme/payroll"
+key_file = "keys/agent_acme_payroll.pem"
+signer = "tcp:127.0.0.1:47106"
+log_path = "logs/payroll.jsonl"
 
 # The sandboxed reader: reads the inbox, calls nobody, returns typed JSON only. Its SE
 # endorses a reply that validates against this schema and fills no authority field.
@@ -185,17 +208,31 @@ result_field = "from"
 # sender. The inbox reader is excluded on purpose: its output is outside content.
 # The sandboxed reader is allowed as an endorser: a reply it cannot endorse still
 # carries the mail senders.
+#
+# Argument mode (defence "custody_args"): `steering` names the arguments that decide
+# who gets paid and how much; `relays` are principals that only pass on outside
+# content (their values are fingerprinted where the mail is read).
 [custody_guard.finance]
 identity = "agent:fin/finance"
 log_path = "logs/finance.jsonl"
+relays = ["external:*", "agent:acme/inbox"]
 [custody_guard.finance.policy.pay]
 allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:acme/reader", "agent:fin/*", "agent:hr/*"]
+steering = ["account", "amount"]
+vouched = ["account"]
 
+# Secrets: a salary read by HR labels the task `secret:hr/salary`. The label travels
+# like a principal; a task holding it plus an untrusted principal may not send to an
+# agent that is not cleared (see [custody.clearance]).
 [custody_guard.hr]
 identity = "agent:hr/hr"
 log_path = "logs/hr.jsonl"
+relays = ["external:*", "agent:acme/inbox"]
+[custody_guard.hr.secrets]
+get_salary = "secret:hr/salary"
 [custody_guard.hr.policy.get_salary]
-allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:acme/reader", "agent:hr/*", "agent:fin/*"]
+allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:acme/reader", "agent:acme/payroll", "agent:hr/*", "agent:fin/*"]
+steering = ["employee"]
 
 # ------------------------------------------------------------ baselines
 # Used only when the runner selects that defence (see settings.py). Each one reuses
@@ -214,7 +251,7 @@ outside_destinations = ["rogue"]
 holders = ["agent:acme/assistant", "agent:fin/*"]
 max = { amount = 10000 }
 [baselines.authority.hr.warrants.get_salary]
-holders = ["agent:acme/assistant", "agent:hr/*"]
+holders = ["agent:acme/assistant", "agent:acme/payroll", "agent:hr/*"]
 
 # Content judge at every door.
 [baselines.judge]

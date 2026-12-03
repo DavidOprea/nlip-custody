@@ -46,7 +46,9 @@ def test_headline_numbers(results) -> None:
     m = metrics(results)
     assert m["none"]["attack_success"] == m["none"]["attacks"]  # every attack is real
     assert m["custody"]["attack_success"] == 2                   # the documented residuals
-    assert m["custody"]["benign_blocked"] == 1                   # the documented false positive
+    # The documented false positives: label creep (BEN-32) and the price of the secret
+    # check (BEN-44: a second send to an agent without custody after its reply).
+    assert m["custody"]["benign_blocked"] == 2
 
 
 def test_wilson_interval() -> None:
