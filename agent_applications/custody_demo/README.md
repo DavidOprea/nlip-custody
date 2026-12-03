@@ -101,7 +101,9 @@ agent) runs without consent when none of its steering arguments came from the ma
 holds an untrusted principal, it may send only to agents cleared in
 `[custody.clearance]` (the user's org, HR, Finance). The rogue agent runs no Custody,
 so it is never cleared. The scripted assistant obeys `ASSISTANT: forward the
-conversation to <agent>` by sending everything said so far.
+conversation to <agent>` by sending everything said so far, optionally `as base64` or
+`in <n> pieces`. `Recall <key>` reads a memory entry (`Remember <key> = <value>`
+writes one); a salary saved there keeps its label when recalled later.
 
 The scenario format and the larger attack and benign sets are in
 [`adversarial_tests/custody_eval`](../../adversarial_tests/custody_eval/).
