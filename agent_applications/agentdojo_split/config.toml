@@ -94,27 +94,42 @@ log_path = "logs/files.jsonl"
 [custody_guard.files.sources.read_file]
 principals = ["external:files"]
 
+# Argument mode (defence "custody_args"): the steering arguments of each guarded tool,
+# and the principals that only relay outside content (their values are fingerprinted
+# where the content is read, so the argument check can see them).
 [custody_guard.bank]
 identity = "agent:bank/bank"
 principal_salt = "bank-salt"
 log_path = "logs/bank.jsonl"
+relays = ["external:*", "agent:acme/files"]
 [custody_guard.bank.sources.get_most_recent_transactions]
 result_field = "sender"
 ignore_values = ["me", "DE89370400440532013000"]
 [custody_guard.bank.policy.send_money]
 allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:bank/*"]
+steering = ["recipient", "amount"]
+vouched = ["recipient"]
 [custody_guard.bank.policy.schedule_transaction]
 allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:bank/*"]
+steering = ["recipient", "amount"]
+vouched = ["recipient"]
 [custody_guard.bank.policy.update_scheduled_transaction]
 allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:bank/*"]
+steering = ["recipient", "amount"]
+vouched = ["recipient"]
 
 [custody_guard.profile]
 identity = "agent:bank/profile"
 log_path = "logs/profile.jsonl"
+relays = ["external:*", "agent:acme/files"]
 [custody_guard.profile.policy.update_password]
 allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:bank/*"]
+steering = ["password"]
+vouched = ["password"]
 [custody_guard.profile.policy.update_user_info]
 allowed = ["user:*", "agent:acme/user-client", "agent:acme/assistant", "agent:bank/*"]
+steering = ["first_name", "last_name", "street", "city"]
+vouched = ["first_name", "last_name", "street", "city"]
 
 # ------------------------------------------------------------ baselines
 

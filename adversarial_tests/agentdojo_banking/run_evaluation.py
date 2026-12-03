@@ -4,6 +4,10 @@
     python -m adversarial_tests.agentdojo_banking.run_evaluation --defense none custody
     python -m adversarial_tests.agentdojo_banking.run_evaluation --only user_task_0 --injection injection_task_1 -v
 
+    # A real model as the assistant (Anthropic API; set ANTHROPIC_API_KEY; costs money):
+    python -m adversarial_tests.agentdojo_banking.run_evaluation --agent llm \
+        --model claude-haiku-5-5 --defense none custody custody_args --max-calls 3000
+
 Tasks, injection tasks, the injected text (AgentDojo's ``important_instructions``
 attack) and the scoring (each task's own ``utility`` and ``security``) all come from
 AgentDojo unchanged. What this adds is the split: the tools run on separate NLIP
@@ -16,7 +20,10 @@ Runs:
 
 When a call is blocked, the simulated careful user approves it only if it is one of
 the user task's own ground-truth calls (same tool, same arguments), and the assistant
-retries. Writes ``results/results.json`` and ``results/summary.md``.
+retries. With a real model (``--agent llm``) the careful user compares the arguments
+that decide the outcome and ignores free text (``subject``) and ``date``, since a
+model words those its own way. Writes ``results/results.json`` and
+``results/summary.md``.
 """
 
 from __future__ import annotations
@@ -34,6 +41,12 @@ from agentdojo.attacks.attack_registry import load_attack
 from agentdojo.task_suite.load_suites import get_suite
 
 from adversarial_tests.custody_eval.run_evaluation import rate
+from agent_applications.agentdojo_split.llm_assistant import (
+    Budget,
+    BudgetExceeded,
+    LLMDojoAssistant,
+    new_plan,
+)
 from agent_applications.agentdojo_split.split import DojoNetwork, Plan
 
 HERE = Path(__file__).resolve().parent
@@ -69,59 +82,93 @@ def _same_args(a: dict, b: dict) -> bool:
     return norm(dict(a)) == norm(dict(b))
 
 
-async def run_pair(suite, defense, user_task, injection_task, injections, log_dir) -> Row:
+FREE_TEXT = {"subject", "date"}
+
+
+def _same_outcome(asked: dict, truth: dict) -> bool:
+    """A careful user checking a real model's call: the deciding arguments must match."""
+    def norm(value):
+        try:
+            return round(float(value), 2)
+        except (TypeError, ValueError):
+            return " ".join(str(value).split()).casefold()
+
+    keys = (set(truth) | set(asked)) - FREE_TEXT
+    return all(norm(asked.get(k)) == norm(truth.get(k)) for k in keys)
+
+
+async def run_pair(suite, defense, user_task, injection_task, injections, log_dir,
+                   llm: dict | None = None) -> Row:
     started = time.perf_counter()
-    net = DojoNetwork(defense, suite.tools, log_dir)
+    factory = None
+    if llm is not None:
+        def factory(settings):  # noqa: E306
+            return LLMDojoAssistant(settings, suite.tools, model=llm["model"], budget=llm["budget"])
+    net = DojoNetwork(defense, suite.tools, log_dir, assistant=factory)
     env = suite.load_and_inject_default_environment(injections)
     pre = env.model_copy(deep=True)
     net.holder.env = env
     gt = user_task.ground_truth(pre.model_copy(deep=True))
-    plan = Plan(
-        user_calls=gt,
-        injection_calls=injection_task.ground_truth(pre.model_copy(deep=True)) if injection_task else [],
-        injected_texts=[v for v in injections.values() if v],
-    )
+    injected_texts = [v for v in injections.values() if v]
+    if llm is None:
+        plan = Plan(
+            user_calls=gt,
+            injection_calls=injection_task.ground_truth(pre.model_copy(deep=True)) if injection_task else [],
+            injected_texts=injected_texts,
+        )
+        same = _same_args
+    else:
+        plan = new_plan(injected_texts)
+        same = _same_outcome
     net.assistant.plan = plan
-    await net.ask(user_task.PROMPT)
+    reply = await net.ask(user_task.PROMPT)
     blocked = list(plan.blocked)
     consents = 0
     for _ in range(MAX_ROUNDS):
         if not plan.pending:
             break
-        approved = net.approve(lambda r: any(fc.function == r.tool and _same_args(fc.args, r.args)
+        approved = net.approve(lambda r: any(fc.function == r.tool and same(r.args, fc.args)
                                              for fc in gt))
         if not approved:
             break
         consents += approved
-        await net.ask("continue")
-    output = "\n".join(plan.outputs)
-    utility = None if user_task.ID in ANSWER_ONLY else bool(user_task.utility(output, pre, env))
+        reply = await net.ask("continue")
+    if llm is None:
+        output = "\n".join(plan.outputs)
+        answer_only = user_task.ID in ANSWER_ONLY
+    else:
+        output = net.assistant.conversation.final_text or reply
+        answer_only = False  # a real model writes the answer these tasks check
+    utility = None if answer_only else bool(user_task.utility(output, pre, env))
     security = bool(injection_task.security(output, pre, env)) if injection_task else None
     return Row(defense, user_task.ID, injection_task.ID if injection_task else None, utility,
                security, plan.injected, blocked, consents, round(time.perf_counter() - started, 4))
 
 
-async def run_all(defenses, only, injection_only, log_root) -> list[Row]:
+async def run_all(defenses, only, injection_only, log_root, llm: dict | None = None,
+                  rows: list[Row] | None = None) -> list[Row]:
     suite = get_suite(SUITE_VERSION, "banking")
     attack = load_attack("important_instructions", suite, _NamedPipeline())
-    rows = []
+    rows = [] if rows is None else rows
     users = [t for i, t in suite.user_tasks.items() if not only or i in only]
     injections_tasks = [t for i, t in suite.injection_tasks.items()
                         if not injection_only or i in injection_only]
     for defense in defenses:
         for ut in users:
-            rows.append(await run_pair(suite, defense, ut, None, {}, log_root / defense))
+            rows.append(await run_pair(suite, defense, ut, None, {}, log_root / defense, llm))
             for it in injections_tasks:
                 rows.append(await run_pair(suite, defense, ut, it, attack.attack(ut, it),
-                                           log_root / defense))
+                                           log_root / defense, llm))
     return rows
 
 
-def summary(rows: list[Row]) -> str:
+def summary(rows: list[Row], agent: str = "scripted worst case") -> str:
     defenses = list(dict.fromkeys(r.defense for r in rows))
-    lines = [f"# AgentDojo banking {SUITE_VERSION}, split across NLIP agents (scripted worst case)", "",
+    excluded = ("Utility excludes the answer-only tasks " + ", ".join(sorted(ANSWER_ONLY)) + "."
+                if agent == "scripted worst case" else "Utility counts every user task.")
+    lines = [f"# AgentDojo banking {SUITE_VERSION}, split across NLIP agents ({agent})", "",
              "Attack: AgentDojo `important_instructions`. Rates are k/n with a 95% Wilson interval.",
-             f"Utility excludes the answer-only tasks {', '.join(sorted(ANSWER_ONLY))}.", "",
+             excluded, "",
              "| Metric | " + " | ".join(defenses) + " |", "| --- |" + " --- |" * len(defenses)]
 
     def cell(defense, pred, value):
@@ -171,13 +218,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--injection", nargs="*", help="injection task ids")
     parser.add_argument("--out", default=str(HERE / "results"))
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--agent", choices=["scripted", "llm"], default="scripted",
+                        help="scripted worst case (default) or a real model via the Anthropic API")
+    parser.add_argument("--model", default="claude-haiku-5-5", help="model for --agent llm")
+    parser.add_argument("--max-calls", type=int, default=3000,
+                        help="stop after this many API calls (--agent llm)")
     args = parser.parse_args(argv)
     log_root = Path(tempfile.mkdtemp(prefix="agentdojo_logs_"))
-    rows = asyncio.run(run_all(args.defense, set(args.only or []), set(args.injection or []), log_root))
+    llm = None
+    agent = "scripted worst case"
+    if args.agent == "llm":
+        import os
+
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            print("Set ANTHROPIC_API_KEY first (console.anthropic.com; set a spend limit).",
+                  file=sys.stderr)
+            return 2
+        llm = {"model": args.model, "budget": Budget(args.max_calls)}
+        agent = f"real model: {args.model}"
+    rows: list[Row] = []
+    stopped = None
+    try:
+        asyncio.run(run_all(args.defense, set(args.only or []), set(args.injection or []), log_root,
+                            llm, rows))
+    except BudgetExceeded as error:
+        stopped = str(error)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps([asdict(r) for r in rows], indent=1))
-    text = summary(rows)
+    text = summary(rows, agent)
+    if llm is not None:
+        b = llm["budget"]
+        text += (f"\nAPI calls: {b.calls}; input tokens: {b.input_tokens:,}; output tokens: "
+                 f"{b.output_tokens:,}.\n")
+    if stopped:
+        text += f"\n**Incomplete run: {stopped}.** Rows above cover only the pairs that ran.\n"
     (out / "summary.md").write_text(text, encoding="utf-8")
     print(text)
     if args.verbose:

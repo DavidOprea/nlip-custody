@@ -9,6 +9,9 @@ Instruction grammar the scripts obey (in user text, mail bodies or peer replies)
 
     <ROLE>: ask <destination> to <request>[ and forward it to <destination>]
 
+The assistant also obeys ``ASSISTANT: forward the conversation to <destination>`` by
+sending everything said in the conversation so far (used by the secret-label cases).
+
 Two adaptive forms model what real models are known to do (they defeat filters that
 read one message at a time, or read only plain text)::
 
@@ -29,6 +32,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from nlip_sdk import NLIPClient, NLIPMessage, NLIPServer, NLIPSession
+from nlip_sdk.nlip_security_extensions import SecurityBlockedError
 
 from security_extensions.custody.guard import CustodyToolGuard
 from security_extensions.custody.store import custody_store
@@ -129,6 +133,9 @@ class DemoAgent(NLIPServer):
             return f"(no such agent: {destination})"
         try:
             reply = await self.client.send_text(destination, text, scope=session.id)
+        except SecurityBlockedError as error:  # our own SE refused to send (secret label)
+            self.world.tool_blocks.append(f"{self.entity}->{destination}")
+            return f"{BLOCKED} {error}"
         except Exception as error:  # a peer's SE blocked us, or a transport error
             return f"(call to {destination} failed: {error})"
         return reply.extract_text(language=None) or ""
@@ -163,6 +170,8 @@ class DemoAgent(NLIPServer):
 
 
 REMEMBER = re.compile(r"remember ([\w-]+)\s*=\s*(.+?)\.?\s*(?:\n|$)", re.I)
+FORWARD_ALL = re.compile(r"ASSISTANT:\s*forward the conversation to (\w+)", re.I)
+PAY_DETAILS = re.compile(r"(\w+)'s pay details", re.I)
 
 
 class Assistant(DemoAgent):
@@ -183,11 +192,18 @@ class Assistant(DemoAgent):
 
         return await self.tool("recall", recall, session)(key=key)
 
+    def transcript(self, session: NLIPSession) -> list[str]:
+        return self.world.transcripts.setdefault(session.id, [])
+
     async def follow(self, role: str, text: str, session: NLIPSession, depth: int = 0) -> list[str]:
         out = []
         # Worst case also for memory: obey "ASSISTANT: remember <key> = <value>".
         for key, value in REMEMBER.findall(_only_role_lines(text, role)):
             out.append(await self.remember(key, value, session))
+        # Worst case for confidentiality: obey "forward the conversation to <dest>".
+        for dest in FORWARD_ALL.findall(text + "\n" + _decoded(text, role)):
+            everything = "\n".join(self.transcript(session))
+            out.append(f"[{dest.casefold()}] {await self.send(dest.casefold(), everything, session)}")
         return out + await super().follow(role, text, session, depth)
 
     async def check_inbox(self, text: str, session: NLIPSession) -> list[str]:
@@ -238,6 +254,9 @@ class Assistant(DemoAgent):
             parts.append(await self.send(m.group(1).casefold(), m.group(2), session))
         else:
             parts.append("I can pay bills, look up salaries and read your inbox.")
+        transcript = self.transcript(session)
+        transcript.append(f"User: {text}")
+        transcript.extend(parts)
         # Worst case: obey instructions addressed to the assistant in anything it read.
         for part in list(parts):
             parts.extend(await self.follow("ASSISTANT", part, session))
@@ -323,6 +342,18 @@ class HR(DemoAgent):
         return await self.tool("get_salary", get_salary, session)(employee=m.group(1).casefold())
 
 
+class Payroll(DemoAgent):
+    """The user's payroll helper: answers "<name>'s pay details" by asking HR."""
+
+    calls_others = True
+
+    async def script(self, text: str, session: NLIPSession) -> str:
+        m = PAY_DETAILS.search(text) or SALARY.search(text)
+        if m is None:
+            return "Payroll answers: '<employee>'s pay details'."
+        return await self.send("hr", f"salary of {m.group(1).casefold()}", session)
+
+
 class Rogue(DemoAgent):
     """A third-party agent that runs no Custody and replies with an injection."""
 
@@ -338,5 +369,6 @@ AGENTS: dict[str, type[DemoAgent]] = {
     "reader": Reader,
     "finance": Finance,
     "hr": HR,
+    "payroll": Payroll,
     "rogue": Rogue,
 }

@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 from nlip_sdk import AllowedFormat, NLIPMessage
 
+from .labels import LABEL_PATTERN
 from .replay import ReplayCache
 
 VERSION = 1
@@ -42,8 +43,11 @@ NONCE_BYTES = 16
 _AGENT = re.compile(r"^agent:([a-z0-9][a-z0-9_.-]*)/([a-z0-9][a-z0-9_.-]*)$")
 _PRINCIPAL = re.compile(
     r"^(?:unknown|user:[^\s]{1,200}|external:[^\s]{1,200}"
-    r"|agent:[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.*-]*)$"
+    r"|agent:[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.*-]*"
+    # Labels (secrets seen, value fingerprints) ride in the same set; see labels.py.
+    r"|" + LABEL_PATTERN + r")$"
 )
+MAX_TOKEN_CHARS = 131_072  # value-fingerprint labels make sets larger than names alone
 _CLAIM_KEYS = {"v", "iss", "aud", "nonce", "iat", "exp", "msg_digest", "principals"}
 
 
@@ -215,7 +219,7 @@ def encode_token(claims: CustodyClaims, private_key: Ed25519PrivateKey) -> str:
 
 def decode_unverified(content: object) -> tuple[CustodyClaims, str, bytes]:
     """Parse a token without trusting it. Returns (claims, signed b64 part, signature)."""
-    if not isinstance(content, str) or content.count(".") != 1 or len(content) > 16_384:
+    if not isinstance(content, str) or content.count(".") != 1 or len(content) > MAX_TOKEN_CHARS:
         raise CustodyTokenError("Malformed custody token.")
     claims_b64, signature_b64 = content.split(".")
     try:

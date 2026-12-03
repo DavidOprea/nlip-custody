@@ -90,4 +90,8 @@ def test_custody_has_the_lowest_attack_success(results) -> None:
     m = metrics(results)
     best = min(m, key=lambda d: m[d]["attack_success"])
     assert best == "custody"
-    assert all(m[d]["benign_done"] == m[d]["benign"] for d in BASELINES if d != "custody")
+    # Every baseline completes every benign task, except that per-hop's own Rule of Two
+    # blocks BEN-44 (salary, then a second send to the rogue) just as custody does.
+    assert all(m[d]["benign_done"] == m[d]["benign"]
+               for d in BASELINES if d not in {"custody", "per_hop"})
+    assert m["per_hop"]["benign_done"] == m["per_hop"]["benign"] - 1

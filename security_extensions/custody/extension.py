@@ -53,7 +53,9 @@ from nlip_sdk.nlip_security_extensions import (
 )
 
 from .consent import consent_subformat, decode_consent_unverified, is_consent_subformat
+from .guard import uncleared_secrets
 from .keys import load_private_key, load_public_key
+from .labels import USER_VALUE_PREFIX, display, matches_any, principals_only, user_value_label
 from .request import decode_request_unverified, is_request_subformat, request_subformat
 from .replay import ReplayCache
 from .signer import CustodySigner, RemoteSigner, Signer, SignerError
@@ -125,6 +127,10 @@ class CustodyExtension(SecurityExtension):
         store: CustodyStore | None = None,
         replay_cache: ReplayCache | None = None,
         clock: Callable[[], float] = time.time,
+        fingerprint_origin: bool = False,
+        user_value_issuers: Collection[str] = (),
+        clearance: Mapping[str, Mapping[str, object]] | None = None,
+        untrusted: Collection[str] = ("external:*", "unknown"),
     ) -> None:
         agent_org(identity)
         if (signer is None) == (key_file is None):
@@ -171,6 +177,17 @@ class CustodyExtension(SecurityExtension):
         # "per-hop" ablation the baselines use.
         self._propagate = propagate
         self._on_invalid = on_invalid_token
+        # Argument mode: the user's client fingerprints what the user typed
+        # (``uval`` labels); other agents accept those labels only from these issuers.
+        self._fingerprint_origin = fingerprint_origin
+        self._user_value_issuers = tuple(user_value_issuers)
+        # Secrets: which destinations may receive a task's secrets when an untrusted
+        # principal is also in the task (see labels.py and the tool guard).
+        self._clearance = {
+            pattern: tuple(rule.get("cleared", ()))  # type: ignore[union-attr]
+            for pattern, rule in (clearance or {}).items()
+        }
+        self._untrusted = tuple(untrusted)
         self.store = store if store is not None else custody_store(identity)
         self.log = DecisionLog(log_path)
 
@@ -222,6 +239,24 @@ class CustodyExtension(SecurityExtension):
             **fields,
         )
 
+    def _leak(self, entries: frozenset[str], destination: str | None) -> str | None:
+        """Why sending this task's data to ``destination`` would leak a secret, or None.
+
+        A secret may leave only to a destination cleared for it, unless nothing
+        untrusted is in the task (then no injection can be steering the send).
+        """
+        if not self._clearance:
+            return None  # no [custody.clearance] configured: the secret check is off
+        secrets = uncleared_secrets(entries, destination, self._clearance)
+        if not secrets:
+            return None
+        untrusted = sorted(p for p in principals_only(entries) if matches_any(p, self._untrusted))
+        if not untrusted:
+            return None
+        return (f"custody: task holds {', '.join(secrets)}, which "
+                f"{destination or 'an agent without custody'} is not cleared for, and "
+                f"untrusted principals ({', '.join(untrusted)}) are in the task")
+
     # --------------------------------------------------------------- evaluate
 
     async def evaluate(self, event: SecurityEvent) -> SecurityDecision:
@@ -242,6 +277,9 @@ class CustodyExtension(SecurityExtension):
             added = {UNKNOWN}
         elif self._propagate:
             added = {claims.iss, *claims.principals}
+            if not matches_any(claims.iss, self._user_value_issuers):
+                # Only the user's own side may vouch for "the user typed this".
+                added = {p for p in added if not p.startswith(USER_VALUE_PREFIX)}
         else:
             added = {claims.iss}
         total = self.store.add(event.scope, added)
@@ -250,8 +288,8 @@ class CustodyExtension(SecurityExtension):
             event,
             "merge",
             iss=claims.iss if claims else None,
-            added=sorted(added),
-            principals=sorted(total),
+            added=display(added),
+            principals=display(total),
             reason=error,
         )
         return None, claims
@@ -284,13 +322,19 @@ class CustodyExtension(SecurityExtension):
 
     async def _server_egress(self, event: SecurityEvent) -> SecurityDecision:
         caller = self.store.caller(event.scope)
+        message = event.message
+        leak = self._leak(self.store.principals(event.scope), caller)
+        if leak is not None:
+            self._record(event, "withhold", reason=leak)
+            message = NLIPMessage.text(f"[BLOCKED {leak}; reply withheld]")
         if caller is None:
             self._record(event, "unsigned", reason="caller sent no custody token")
-            return SecurityDecision.allow()
+            return (SecurityDecision.allow() if message is event.message
+                    else SecurityDecision.replace(message, "secret withheld"))
         principals, note = self._reply_principals(event)
-        signed = await self._sign(event.message, caller, principals)
+        signed = await self._sign(message, caller, principals)
         requests = await self._attach_requests(signed, event.scope)
-        self._record(event, "sign", aud=caller, principals=sorted(principals),
+        self._record(event, "sign", aud=caller, principals=display(principals),
                      consent_requests=requests, **({"endorsement": note} if note else {}))
         return SecurityDecision.replace(signed, "custody token attached")
 
@@ -318,15 +362,25 @@ class CustodyExtension(SecurityExtension):
     async def _client_egress(self, event: SecurityEvent) -> SecurityDecision:
         destination = (event.session.peer or "").casefold()
         aud = self._peers.get(destination)
-        if aud is None:
-            self._record(event, "unsigned", reason="destination runs no custody")
-            return SecurityDecision.allow()
         if event.scope is None and self._origin:
             # An originating client (e.g. the user's chat client): the human
             # authors each message, so only the configured origin principals apply.
-            principals = self._origin
+            principals = frozenset(self._origin)
+            if self._fingerprint_origin:
+                typed = user_value_label(event.message.extract_text(language=None) or "")
+                if typed is not None:
+                    principals |= {typed}
         else:
             principals = self.store.principals(event.scope)
+        # Checked before the "no custody" early return: a destination that runs no
+        # custody is exactly the one that is never cleared for a secret.
+        leak = self._leak(principals, aud)
+        if leak is not None:
+            self._record(event, "block", aud=aud, reason=leak)
+            return SecurityDecision.block(leak)
+        if aud is None:
+            self._record(event, "unsigned", reason="destination runs no custody")
+            return SecurityDecision.allow()
         if not self._propagate:
             principals = frozenset()
         signed = await self._sign(event.message, aud, principals)
@@ -338,7 +392,7 @@ class CustodyExtension(SecurityExtension):
                 continue
             signed.add_token(token, consent_subformat(issuer))
         self._record(
-            event, "sign", aud=aud, principals=sorted(principals), consents=len(consents)
+            event, "sign", aud=aud, principals=display(principals), consents=len(consents)
         )
         return SecurityDecision.replace(signed, "custody token attached")
 
